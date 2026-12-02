@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.content.Intent
 import android.graphics.PointF
 import android.view.Display
 import android.view.Gravity
@@ -13,6 +14,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.*
@@ -24,42 +26,151 @@ class SolverService : AccessibilityService() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var button: Button? = null
-    private var busy = false
+    private var job: Job? = null
+
+    // Buttons to tap on "level complete" / reward screens (exact line text, upper-case).
+    private val nextButtons = setOf(
+        "NEXT", "NEXT LEVEL", "CONTINUE", "PLAY", "CLAIM", "COLLECT",
+        "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE"
+    )
 
     override fun onServiceConnected() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val b = Button(this).apply {
-            text = "SOLVE"
-            setOnClickListener { if (!busy) scope.launch { solve() } }
+            text = "START"
+            setOnClickListener { toggle() }
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.BOTTOM or Gravity.START }
         wm.addView(b, lp)
         button = b
     }
 
-    private suspend fun solve() {
-        busy = true
-        button?.text = "..."
-        try {
-            val bmp = screenshot() ?: return toast("Screenshot failed")
-            val text = recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
-            val p = GridParser.parse(text) ?: return toast("Grid not found")
-            var found = 0
-            for (w in p.words) {
-                val m = Solver.find(p.grid, w) ?: continue
-                swipe(p.centers[m.first.r][m.first.c], p.centers[m.second.r][m.second.c])
-                found++
-                delay(300)
-            }
-            toast("${p.grid.size}x${p.grid[0].size} grid, solved $found/${p.words.size} words")
-        } finally {
-            busy = false
-            button?.text = "SOLVE"
+    private fun toggle() {
+        if (job?.isActive == true) {
+            job?.cancel()
+            button?.text = "START"
+            toast("Stopped")
+        } else {
+            button?.text = "STOP"
+            job = scope.launch { runLoop() }
         }
+    }
+
+    private var gamePackage: String? = null
+    private var lastShot: Bitmap? = null
+
+    private suspend fun ocr(bmp: Bitmap): Text =
+        recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
+
+    private suspend fun runLoop() {
+        // Letters seen over several OCR passes of the same level (majority vote, fixes misreads).
+        var votes: Array<Array<MutableMap<Char, Int>>>? = null
+        var voteKey = ""
+        var idle = 0
+        var stuckRounds = 0
+        var lastRemaining = -1
+        try {
+            while (true) {
+                try {
+                    // If the game was closed or we left it, bring it back.
+                    val pkg = rootInActiveWindow?.packageName?.toString()
+                    if (gamePackage != null && pkg != null && pkg != gamePackage &&
+                        pkg != packageName && !pkg.contains("systemui")
+                    ) {
+                        packageManager.getLaunchIntentForPackage(gamePackage!!)?.let {
+                            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(it)
+                        }
+                        delay(4000)
+                        continue
+                    }
+
+                    val bmp = screenshot()
+                    if (bmp == null) { delay(1500); continue }
+                    lastShot = bmp
+                    val text = ocr(bmp)
+                    val p = GridParser.parse(text, bmp)
+
+                    if (p != null && p.words.isNotEmpty()) {
+                        if (gamePackage == null && pkg != null && pkg != packageName) gamePackage = pkg
+
+                        // Merge letters from repeated reads of the same grid shape + word list.
+                        val key = "${p.grid.size}x${p.grid[0].size}:" + p.words.sorted()
+                        if (key != voteKey || votes == null) {
+                            voteKey = key
+                            votes = Array(p.grid.size) { Array(p.grid[0].size) { mutableMapOf<Char, Int>() } }
+                            lastRemaining = -1; stuckRounds = 0
+                        }
+                        for (r in p.grid.indices) for (c in p.grid[r].indices) {
+                            val ch = p.grid[r][c]
+                            if (ch != '?') votes!![r][c].merge(ch, 1, Int::plus)
+                        }
+                        for (r in p.grid.indices) for (c in p.grid[r].indices) {
+                            votes!![r][c].maxByOrNull { it.value }?.let { p!!.grid[r][c] = it.key }
+                        }
+
+                        if (p.remaining.isNotEmpty()) {
+                            idle = 0
+                            if (p.remaining.size == lastRemaining) stuckRounds++ else stuckRounds = 0
+                            lastRemaining = p.remaining.size
+                            // Allow wider fuzzy matching the longer we are stuck.
+                            val fuzz = if (stuckRounds >= 2) 2 else 1
+                            solveRemaining(p, fuzz)
+                            delay(1200)
+                            continue
+                        }
+                    }
+
+                    // Level complete (or not a puzzle): press Next / Continue etc.
+                    if (tapButton(text)) { idle = 0; delay(2000); continue }
+
+                    idle++
+                    if (idle >= 4) {
+                        val dm = resources.displayMetrics
+                        tap(PointF(dm.widthPixels / 2f, dm.heightPixels * 0.6f))
+                        idle = 0
+                    }
+                    delay(1500)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    delay(1500)
+                }
+            }
+        } finally {
+            button?.text = "START"
+        }
+    }
+
+    /** Swipes each still-unfound word; checks after every swipe whether it turned grey. */
+    private suspend fun solveRemaining(p: Parsed, fuzz: Int) {
+        for (w in p.remaining) {
+            val candidates = Solver.findAll(p.grid, w, fuzz).take(4)
+            for (m in candidates) {
+                swipe(p.centers[m.start.r][m.start.c], p.centers[m.end.r][m.end.c], p.pitch)
+                delay(500)
+                val shot = screenshot() ?: continue
+                val now = GridParser.parse(ocr(shot), shot)
+                if (now != null && w !in now.remaining) break   // word accepted
+            }
+        }
+    }
+
+    private suspend fun tapButton(text: Text): Boolean {
+        for (b in text.textBlocks) for (l in b.lines) {
+            val t = l.text.trim().uppercase()
+            val box = l.boundingBox ?: continue
+            if (t in nextButtons) {
+                tap(PointF(box.exactCenterX(), box.exactCenterY()))
+                return true
+            }
+        }
+        return false
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
@@ -70,16 +181,32 @@ class SolverService : AccessibilityService() {
                 val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
                 val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
                 r.hardwareBuffer.close()
-                cont.resume(soft)
+                if (cont.isActive) cont.resume(soft)
             }
-            override fun onFailure(errorCode: Int) { cont.resume(null) }
+            override fun onFailure(errorCode: Int) { if (cont.isActive) cont.resume(null) }
         })
     }
 
-    private suspend fun swipe(a: PointF, b: PointF) = suspendCancellableCoroutine<Unit> { cont ->
-        val path = Path().apply { moveTo(a.x, a.y); lineTo(b.x, b.y) }
+    /** Drags a->b, then keeps moving a little inside the last cell so the game registers it. */
+    private suspend fun swipe(a: PointF, b: PointF, pitch: Float) {
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val len = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+        val ox = dx / len * pitch * 0.15f
+        val oy = dy / len * pitch * 0.15f
+        val path = Path().apply {
+            moveTo(a.x, a.y)
+            lineTo(b.x, b.y)
+            lineTo(b.x + ox, b.y + oy)
+        }
+        gesture(path, 600)
+    }
+
+    private suspend fun tap(a: PointF) = gesture(Path().apply { moveTo(a.x, a.y) }, 60)
+
+    private suspend fun gesture(path: Path, duration: Long) = suspendCancellableCoroutine<Unit> { cont ->
         val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 350)).build()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
         val ok = dispatchGesture(g, object : GestureResultCallback() {
             override fun onCompleted(d: GestureDescription?) { if (cont.isActive) cont.resume(Unit) }
             override fun onCancelled(d: GestureDescription?) { if (cont.isActive) cont.resume(Unit) }
