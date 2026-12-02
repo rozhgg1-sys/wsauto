@@ -1,0 +1,3 @@
+<resources>
+    <string name="service_desc">Reads the word-search screen and swipes over the words.</string>
+</resources>
