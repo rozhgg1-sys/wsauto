@@ -3,6 +3,7 @@ package com.example.wsauto
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.content.Intent
@@ -11,7 +12,11 @@ import android.view.Display
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.View
 import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -34,11 +39,22 @@ class SolverService : AccessibilityService() {
         "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE"
     )
 
+    private var panel: View? = null
+
     override fun onServiceConnected() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val b = Button(this).apply {
+        val start = Button(this).apply {
             text = "START"
             setOnClickListener { toggle() }
+        }
+        val list = Button(this).apply {
+            text = "WORDS"
+            setOnClickListener { showWords() }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(start)
+            addView(list)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -46,8 +62,51 @@ class SolverService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.BOTTOM or Gravity.START }
-        wm.addView(b, lp)
-        button = b
+        wm.addView(row, lp)
+        button = start
+    }
+
+    private fun hidePanel() {
+        panel?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+        panel = null
+    }
+
+    /** Lists every dictionary word that can be found in the current grid. Tap the list to close it. */
+    private fun showWords() {
+        if (panel != null) { hidePanel(); return }
+        if (job?.isActive == true) { toast("Stop the loop first"); return }
+        scope.launch {
+            val bmp = screenshot() ?: return@launch toast("Screenshot failed")
+            val p = GridParser.parse(ocr(bmp), bmp) ?: return@launch toast("Grid not found")
+            val found = withContext(Dispatchers.Default) { WordFinder.findAll(this@SolverService, p.grid) }
+            val inGame = p.words.toSet()
+            val sb = StringBuilder("${found.size} words in this ${p.grid.size}x${p.grid[0].size} grid")
+            sb.append("\n(* = in the game's list, tap to close)\n")
+            found.groupBy { it.length }.toSortedMap(compareByDescending { it }).forEach { (len, ws) ->
+                sb.append("\n$len letters:\n")
+                sb.append(ws.joinToString("   ") { if (it in inGame) "$it*" else it })
+                sb.append("\n")
+            }
+            val dm = resources.displayMetrics
+            val tv = TextView(this@SolverService).apply {
+                text = sb.toString()
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setPadding(32, 32, 32, 32)
+                setOnClickListener { hidePanel() }
+            }
+            val sv = ScrollView(this@SolverService).apply {
+                setBackgroundColor(0xEE222222.toInt())
+                addView(tv)
+            }
+            val lp = WindowManager.LayoutParams(
+                (dm.widthPixels * 0.92).toInt(), (dm.heightPixels * 0.6).toInt(),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+            ).apply { gravity = Gravity.CENTER }
+            (getSystemService(WINDOW_SERVICE) as WindowManager).addView(sv, lp)
+            panel = sv
+        }
     }
 
     private fun toggle() {
@@ -56,6 +115,7 @@ class SolverService : AccessibilityService() {
             button?.text = "START"
             toast("Stopped")
         } else {
+            hidePanel()
             button?.text = "STOP"
             job = scope.launch { runLoop() }
         }
