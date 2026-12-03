@@ -36,7 +36,8 @@ class SolverService : AccessibilityService() {
     // Buttons to tap on "level complete" / reward screens (exact line text, upper-case).
     private val nextButtons = setOf(
         "NEXT", "NEXT LEVEL", "CONTINUE", "PLAY", "CLAIM", "COLLECT",
-        "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE"
+        "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE",
+        "RETRY", "TRY AGAIN", "REPLAY", "RESTART", "NO THANKS", "NO, THANKS"
     )
 
     private var panel: View? = null
@@ -150,31 +151,78 @@ class SolverService : AccessibilityService() {
         }
     }
 
-    /** "3 tile match" games: find tiles on screen, tap sets of three identical ones, repeat. */
+    /** Two screenshots in a row must agree, so animations ("Good!", ice, flying tiles) don't fool us. */
+    private suspend fun stableScan(): Pair<Bitmap, TileScan>? {
+        var prev: TileScan? = null
+        var lastBmp: Bitmap? = null
+        var lastScan: TileScan? = null
+        repeat(6) {
+            val bmp = screenshot()
+            if (bmp == null) { delay(600); return@repeat }
+            val scan = withContext(Dispatchers.Default) { TileDetector.detect(bmp) }
+            lastBmp = bmp
+            lastScan = scan
+            val p = prev
+            if (p != null && p.board.size == scan.board.size && p.tray.size == scan.tray.size) return bmp to scan
+            prev = scan
+            delay(450)
+        }
+        val b = lastBmp
+        val s = lastScan
+        return if (b != null && s != null) b to s else null
+    }
+
+    /** "3 tile match" games: plan a few moves ahead, tap sets of identical tiles, use power-ups if stuck. */
     private suspend fun tileLoop() {
         var idle = 0
         var first = true
         var lastKey = ""
         var attempt = 0
+        var sinceRescue = 99
         try {
             while (true) {
                 try {
-                    val bmp = screenshot()
-                    if (bmp == null) { delay(1200); continue }
-                    val scan = withContext(Dispatchers.Default) { TileDetector.detect(bmp) }
+                    val (bmp, scan) = stableScan() ?: run { delay(1000); null } ?: continue
                     if (first) { toast("Tiles: ${scan.board.size} on board, ${scan.tray.size} in tray"); first = false }
                     // If the counts did not change since the last round, the last taps did nothing:
-                    // move on to the next-best plan instead of repeating the same one.
+                    // move on to the next-best move instead of repeating the same one.
                     val key = "${scan.board.size}/${scan.tray.size}"
                     if (key == lastKey) attempt++ else { attempt = 0; lastKey = key }
-                    val taps = TileDetector.choose(scan, attempt)
+                    sinceRescue++
+                    val mv = TileDetector.choose(scan, attempt)
+                    if (mv.needPowerUp) {
+                        // No safe tap left: use a power-up (bottom buttons) before the tray fills up.
+                        val i = powerUsed.indexOfFirst { it < 2 }
+                        if (i >= 0) {
+                            powerUsed[i]++
+                            val dm = resources.displayMetrics
+                            val fx = floatArrayOf(0.503f, 0.723f, 0.283f)[i]
+                            tap(PointF(dm.widthPixels * fx, dm.heightPixels * 0.912f))
+                            delay(1800)
+                            continue
+                        }
+                    }
+                    val taps = mv.taps
+                    if (taps == null) {
+                        // Every move would overflow the tray: try the wand, then the shuffle button.
+                        val dm = resources.displayMetrics
+                        if (sinceRescue >= 3) {
+                            sinceRescue = 0
+                            tap(PointF(dm.widthPixels * 0.503f, dm.heightPixels * 0.910f)); delay(1800)
+                            tap(PointF(dm.widthPixels * 0.726f, dm.heightPixels * 0.910f)); delay(1800)
+                        } else {
+                            delay(1000)
+                        }
+                        continue
+                    }
                     if (taps.isNotEmpty()) {
                         idle = 0
                         for (t in taps) { tap(PointF(t.cx, t.cy)); delay(380) }
-                        delay(900)
+                        delay(700)
                         continue
                     }
-                    // No tiles: level finished or a popup. Press Next / Continue / Claim ...
+                    // No tiles: level finished/failed or a popup. Press Next / Continue / Retry ...
+                    powerUsed.fill(0)
                     val text = ocr(bmp)
                     if (tapButton(text)) { idle = 0; delay(2000); continue }
                     idle++
