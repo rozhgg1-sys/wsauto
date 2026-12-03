@@ -2,8 +2,12 @@ package com.example.wsauto
 
 import android.graphics.Bitmap
 
-class Tile(val cx: Float, val cy: Float, val w: Float, val sig: IntArray, val bright: Float)
+class Tile(val cx: Float, val cy: Float, val w: Float, val sig: IntArray, val bright: Float, val covers: Int = 0)
+class Plan(val taps: List<Tile>, val danger: Boolean)
 class TileScan(val board: List<Tile>, val tray: List<Tile>)
+
+/** [needPowerUp] = no safe tap exists; [taps] is then only a last-resort tap. */
+class Move(val taps: List<Tile>, val needPowerUp: Boolean = false)
 
 /**
  * Finds the light-lavender tiles of a "tile match" game on a screenshot, tells identical icons
@@ -69,6 +73,18 @@ object TileDetector {
         }
         if (cands.isEmpty()) return TileScan(emptyList(), emptyList())
 
+        // Partly hidden tiles (visible slivers): used to guess which free tile covers the most others.
+        val candSet = cands.toHashSet()
+        val partials = comps.filter { it !in candSet && it.maxX - it.minX >= 9 && it.maxY - it.minY >= 9 && it.area >= 25 }
+
+        // Pieces of tiles that are partly hidden: tapping a free tile next to many of them uncovers more.
+        val partials = comps.filter {
+            it !in cands && it.area >= 25 && (it.maxX - it.minX + 1) >= 6 && (it.maxY - it.minY + 1) >= 6
+        }
+        fun coversOf(c: Comp): Int = partials.count {
+            it.maxX >= c.minX - 5 && it.minX <= c.maxX + 5 && it.maxY >= c.minY - 5 && it.minY <= c.maxY + 5
+        }
+
         fun toTile(c: Comp): Tile {
             val bw = c.maxX - c.minX + 1
             val cx = (c.minX + c.maxX) / 2f
@@ -81,7 +97,13 @@ object TileDetector {
                 sum += (((col shr 16) and 255) + ((col shr 8) and 255) + (col and 255)) / 3f
                 n++
             }
-            return Tile(cx * S, cy * S, bw * S.toFloat(), signature(px, w, h, cx, cy, bw), if (n > 0) sum / n else 0f)
+            val reach = bw / 2f + bw * 0.55f
+            val covers = partials.count { pc ->
+                val pcx = (pc.minX + pc.maxX) / 2f
+                val pcy = (pc.minY + pc.maxY) / 2f
+                Math.abs(pcx - cx) <= reach && Math.abs(pcy - cy) <= reach
+            }
+            return Tile(cx * S, cy * S, bw * S.toFloat(), signature(px, w, h, cx, cy, bw), if (n > 0) sum / n else 0f, covers)
         }
 
         // The tray is the row of slots at the top of the screen; everything below it is the board.
@@ -145,12 +167,38 @@ object TileDetector {
         var tray = 0
     }
 
+    /** Best value reachable: 10 per set cleared minus final tray size; -1000 = lost. Only free tiles are used. */
+    private fun search(tray: IntArray, free: IntArray, depth: Int, memo: HashMap<String, Int>): Int {
+        val trayN = tray.sum()
+        if (depth == 0) return -trayN
+        val key = tray.joinToString(",") + "|" + free.joinToString(",") + "#" + depth
+        memo[key]?.let { return it }
+        var best = -trayN
+        for (i in free.indices) {
+            if (free[i] == 0) continue
+            val nt = tray.copyOf()
+            val nf = free.copyOf()
+            nf[i]--
+            nt[i]++
+            var gain = 0
+            if (nt[i] == 3) { nt[i] = 0; gain = 10 }
+            if (nt.sum() >= TRAY_SIZE) continue          // tray full without a match = lost
+            val v = gain + search(nt, nf, depth - 1, memo)
+            if (v > best) best = v
+        }
+        memo[key] = best
+        return best
+    }
+
+    private const val TRAY_SIZE = 7
+    private const val DEPTH = 6
+
     /**
-     * Which tiles to tap next (empty = nothing to do on this screen).
+     * Picks the next move while keeping the 7-slot tray from filling up.
      * [attempt] > 0 means the previous taps changed nothing, so try the next-best plan.
      */
-    fun choose(scan: TileScan, attempt: Int = 0): List<Tile> {
-        if (scan.board.isEmpty()) return emptyList()
+    fun choose(scan: TileScan, attempt: Int = 0): Move {
+        if (scan.board.isEmpty()) return Move(emptyList())
         // Tiles noticeably darker than the brightest are covered by another tile: not tappable.
         val maxB = scan.board.maxOf { it.bright }
         val free = scan.board.filter { it.bright >= maxB - 18f }
@@ -164,16 +212,30 @@ object TileDetector {
             clusters.minByOrNull { dist(it.rep, t.sig) }?.let { if (dist(it.rep, t.sig) < 20f) it.tray++ }
         }
 
-        val plans = ArrayList<List<Tile>>()
-        // 1) finish a set that is already partly in the tray
-        clusters.filter { it.tray in 1..2 && it.free.size >= 3 - it.tray }
-            .sortedByDescending { it.tray }.forEach { plans.add(it.free.take(3 - it.tray)) }
-        // 2) three identical free tiles
-        clusters.filter { it.free.size >= 3 }.forEach { plans.add(it.free.take(3)) }
-        // 3) otherwise one tile of the type most likely to complete soon
-        clusters.filter { it.free.isNotEmpty() }
-            .sortedByDescending { it.tray * 2 + it.free.size }.forEach { plans.add(it.free.take(1)) }
+        val occupied = scan.tray.size
+        val plans = ArrayList<Pair<Int, List<Tile>>>()   // score -> taps
+        for (cl in clusters) {
+            val k = cl.tray
+            val f = cl.free.size
+            if (f == 0) continue
+            // Finish a set that is already partly in the tray (always safe, frees slots).
+            if (k in 1..2 && f >= 3 - k) { plans.add(1000 + k * 10 to cl.free.take(3 - k)); continue }
+            // Three identical free tiles: needs two spare slots while the set is built.
+            if (k == 0 && f >= 3 && occupied <= 4) { plans.add(500 to cl.free.take(3)); continue }
+            // Single tap: never leave fewer than 2 free slots for a brand-new type,
+            // and never fill the last slot without completing a set.
+            val after = occupied + 1
+            if (after >= 7) continue
+            if (after >= 6 && k == 0) continue
+            val visible = k + f
+            plans.add(20 * k + 8 * f + (if (visible >= 3) 30 else 0) to cl.free.take(1))
+        }
+        plans.sortByDescending { it.first }
 
-        return if (plans.isEmpty()) emptyList() else plans[attempt % plans.size]
+        if (plans.isEmpty()) {
+            // Nothing safe: ask for a power-up; the single tap is only a fallback.
+            return Move(listOfNotNull(free.minByOrNull { it.cy }), needPowerUp = true)
+        }
+        return Move(plans[attempt % plans.size].second)
     }
 }
