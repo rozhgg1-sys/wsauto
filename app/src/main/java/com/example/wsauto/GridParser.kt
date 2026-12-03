@@ -84,10 +84,16 @@ object GridParser {
             val tight = boxes.size >= 2 &&
                 (boxes.last().centerX() - boxes.first().centerX()).toFloat() / (boxes.size - 1) < eb.height() * 1.6f
             if (tight) {
-                if (e.text.length >= 2 && e.text.all { it in 'A'..'Z' } && onWhiteCard(bmp, eb)) {
-                    words.add(e.text)
-                    // Found words turn light grey; unfound ones stay black.
-                    if (darkest(bmp, eb) < 110) remaining.add(e.text)
+                // Keep only A-Z: a bonus icon next to a word (e.g. the compass) can be read as junk.
+                val txt = e.text.filter { it in 'A'..'Z' }
+                if (txt.length >= 2 && onWhiteCard(bmp, eb)) {
+                    words.add(txt)
+                    // Found words turn light grey; unfound ones stay black. Ignore the icon's pixels.
+                    val letterBoxes = e.symbols
+                        .filter { (it.text.firstOrNull() ?: ' ') in 'A'..'Z' }
+                        .mapNotNull { it.boundingBox }
+                    val dk = letterBoxes.minOfOrNull { darkest(bmp, it) } ?: darkest(bmp, eb)
+                    if (dk < 110) remaining.add(txt)
                 }
             } else {
                 for (s in e.symbols) {
