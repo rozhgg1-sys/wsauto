@@ -74,6 +74,7 @@ class SolverService : AccessibilityService() {
         var idle = 0
         var stuckRounds = 0
         var lastRemaining = -1
+        val tries = mutableMapOf<String, Int>()   // attempts per word on this level
         try {
             while (true) {
                 try {
@@ -105,6 +106,7 @@ class SolverService : AccessibilityService() {
                             voteKey = key
                             votes = Array(p.grid.size) { Array(p.grid[0].size) { mutableMapOf<Char, Int>() } }
                             lastRemaining = -1; stuckRounds = 0
+                            tries.clear()
                         }
                         for (r in p.grid.indices) for (c in p.grid[r].indices) {
                             val ch = p.grid[r][c]
@@ -114,13 +116,17 @@ class SolverService : AccessibilityService() {
                             votes!![r][c].maxByOrNull { it.value }?.let { p!!.grid[r][c] = it.key }
                         }
 
-                        if (p.remaining.isNotEmpty()) {
+                        // Words we already tried several times without success are skipped,
+                        // so one unreadable word can never freeze the loop.
+                        val todo = p.remaining.filter { (tries[it] ?: 0) < 4 }
+                        if (todo.isNotEmpty()) {
                             idle = 0
                             if (p.remaining.size == lastRemaining) stuckRounds++ else stuckRounds = 0
                             lastRemaining = p.remaining.size
                             // Allow wider fuzzy matching the longer we are stuck.
                             val fuzz = if (stuckRounds >= 2) 2 else 1
-                            solveRemaining(p, fuzz)
+                            todo.forEach { tries[it] = (tries[it] ?: 0) + 1 }
+                            solveRemaining(p, todo, fuzz)
                             delay(1200)
                             continue
                         }
@@ -148,8 +154,8 @@ class SolverService : AccessibilityService() {
     }
 
     /** Swipes each still-unfound word; checks after every swipe whether it turned grey. */
-    private suspend fun solveRemaining(p: Parsed, fuzz: Int) {
-        for (w in p.remaining) {
+    private suspend fun solveRemaining(p: Parsed, todo: List<String>, fuzz: Int) {
+        for (w in todo) {
             val candidates = Solver.findAll(p.grid, w, fuzz).take(4)
             for (m in candidates) {
                 swipe(p.centers[m.start.r][m.start.c], p.centers[m.end.r][m.end.c], p.pitch)
