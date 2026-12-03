@@ -57,6 +57,22 @@ object GridParser {
         return min
     }
 
+    /** Word-list entries sit on a white card; the title banner ("PLACES TO LIVE") is orange. */
+    private fun onWhiteCard(bmp: Bitmap, r: android.graphics.Rect): Boolean {
+        val m = 6
+        val pts = listOf(
+            r.left - m to r.top - m, r.right + m to r.top - m,
+            r.left - m to r.bottom + m, r.right + m to r.bottom + m
+        )
+        var white = 0
+        for ((x, y) in pts) {
+            if (x !in 0 until bmp.width || y !in 0 until bmp.height) continue
+            val c = bmp.getPixel(x, y)
+            if (Color.red(c) > 225 && Color.green(c) > 225 && Color.blue(c) > 225) white++
+        }
+        return white >= 3
+    }
+
     fun parse(t: Text, bmp: Bitmap): Parsed? {
         val syms = mutableListOf<Sym>()
         val words = mutableListOf<String>()
@@ -68,7 +84,7 @@ object GridParser {
             val tight = boxes.size >= 2 &&
                 (boxes.last().centerX() - boxes.first().centerX()).toFloat() / (boxes.size - 1) < eb.height() * 1.6f
             if (tight) {
-                if (e.text.length >= 2 && e.text.all { it in 'A'..'Z' }) {
+                if (e.text.length >= 2 && e.text.all { it in 'A'..'Z' } && onWhiteCard(bmp, eb)) {
                     words.add(e.text)
                     // Found words turn light grey; unfound ones stay black.
                     if (darkest(bmp, eb) < 110) remaining.add(e.text)
