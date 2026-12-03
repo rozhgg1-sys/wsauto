@@ -135,6 +135,7 @@ class SolverService : AccessibilityService() {
         var stuckRounds = 0
         var lastRemaining = -1
         val tries = mutableMapOf<String, Int>()   // attempts per word on this level
+        val picTried = mutableSetOf<String>()     // picture-mode swipes already done
         try {
             while (true) {
                 try {
@@ -156,6 +157,25 @@ class SolverService : AccessibilityService() {
                     lastShot = bmp
                     val text = ocr(bmp)
                     val p = GridParser.parse(text, bmp)
+                    if (p == null) picTried.clear()
+
+                    // Picture levels: the word list is images, so there is no text to read.
+                    // Try every dictionary word found in the grid (the game ignores wrong ones).
+                    if (p != null && p.words.isEmpty()) {
+                        var swiped = 0
+                        val cands = withContext(Dispatchers.Default) {
+                            WordFinder.findPlacements(this@SolverService, p.grid)
+                        }.sortedByDescending { it.word.length }
+                        for (m in cands) {
+                            val id = "${m.word}@${m.start.r},${m.start.c}-${m.end.r},${m.end.c}"
+                            if (!picTried.add(id)) continue
+                            if (covered(bmp, p, m)) continue     // already found (highlighted)
+                            swipe(p.centers[m.start.r][m.start.c], p.centers[m.end.r][m.end.c], p.pitch)
+                            swiped++
+                            delay(600)
+                        }
+                        if (swiped > 0) { idle = 0; delay(1500); continue }
+                    }
 
                     if (p != null && p.words.isNotEmpty()) {
                         if (gamePackage == null && pkg != null && pkg != packageName) gamePackage = pkg
@@ -225,6 +245,20 @@ class SolverService : AccessibilityService() {
                 if (now != null && w !in now.remaining) break   // word accepted
             }
         }
+    }
+
+    /** True if every cell of the placement already has a coloured highlight behind it. */
+    private fun covered(bmp: Bitmap, p: Parsed, m: Placement): Boolean {
+        val dr = Integer.signum(m.end.r - m.start.r)
+        val dc = Integer.signum(m.end.c - m.start.c)
+        for (i in m.word.indices) {
+            val pt = p.centers[m.start.r + dr * i][m.start.c + dc * i]
+            val x = (pt.x - p.pitch * 0.36f).toInt().coerceIn(0, bmp.width - 1)
+            val y = pt.y.toInt().coerceIn(0, bmp.height - 1)
+            val c = bmp.getPixel(x, y)
+            if (Color.red(c) > 228 && Color.green(c) > 228 && Color.blue(c) > 228) return false
+        }
+        return true
     }
 
     private suspend fun tapButton(text: Text): Boolean {
