@@ -40,6 +40,7 @@ class SolverService : AccessibilityService() {
     )
 
     private var panel: View? = null
+    private var tilesButton: Button? = null
 
     override fun onServiceConnected() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -51,10 +52,16 @@ class SolverService : AccessibilityService() {
             text = "WORDS"
             setOnClickListener { showWords() }
         }
+        val tiles = Button(this).apply {
+            text = "TILES"
+            setOnClickListener { toggleTiles() }
+        }
+        tilesButton = tiles
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(start)
             addView(list)
+            addView(tiles)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -115,6 +122,7 @@ class SolverService : AccessibilityService() {
         if (job?.isActive == true) {
             job?.cancel()
             button?.text = "START"
+            tilesButton?.text = "TILES"
             toast("Stopped")
         } else {
             hidePanel()
@@ -128,6 +136,58 @@ class SolverService : AccessibilityService() {
 
     private suspend fun ocr(bmp: Bitmap): Text =
         recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
+
+    private fun toggleTiles() {
+        if (job?.isActive == true) {
+            job?.cancel()
+            button?.text = "START"
+            tilesButton?.text = "TILES"
+            toast("Stopped")
+        } else {
+            hidePanel()
+            tilesButton?.text = "STOP"
+            job = scope.launch { tileLoop() }
+        }
+    }
+
+    /** "3 tile match" games: find tiles on screen, tap sets of three identical ones, repeat. */
+    private suspend fun tileLoop() {
+        var idle = 0
+        var first = true
+        try {
+            while (true) {
+                try {
+                    val bmp = screenshot()
+                    if (bmp == null) { delay(1200); continue }
+                    val scan = withContext(Dispatchers.Default) { TileDetector.detect(bmp) }
+                    if (first) { toast("Tiles: ${scan.board.size} on board, ${scan.tray.size} in tray"); first = false }
+                    val taps = TileDetector.choose(scan)
+                    if (taps.isNotEmpty()) {
+                        idle = 0
+                        for (t in taps) { tap(PointF(t.cx, t.cy)); delay(380) }
+                        delay(900)
+                        continue
+                    }
+                    // No tiles: level finished or a popup. Press Next / Continue / Claim ...
+                    val text = ocr(bmp)
+                    if (tapButton(text)) { idle = 0; delay(2000); continue }
+                    idle++
+                    if (idle >= 4) {
+                        val dm = resources.displayMetrics
+                        tap(PointF(dm.widthPixels / 2f, dm.heightPixels * 0.6f))
+                        idle = 0
+                    }
+                    delay(1200)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    delay(1200)
+                }
+            }
+        } finally {
+            tilesButton?.text = "TILES"
+        }
+    }
 
     private suspend fun runLoop() {
         // Letters seen over several OCR passes of the same level (majority vote, fixes misreads).
