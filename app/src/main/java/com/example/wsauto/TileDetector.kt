@@ -3,7 +3,6 @@ package com.example.wsauto
 import android.graphics.Bitmap
 
 class Tile(val cx: Float, val cy: Float, val w: Float, val sig: IntArray, val bright: Float, val covers: Int = 0)
-class Plan(val taps: List<Tile>, val danger: Boolean)
 class TileScan(val board: List<Tile>, val tray: List<Tile>)
 
 /** [needPowerUp] = no safe tap exists; [taps] is then only a last-resort tap. */
@@ -73,18 +72,10 @@ object TileDetector {
         }
         if (cands.isEmpty()) return TileScan(emptyList(), emptyList())
 
-        // Partly hidden tiles (visible slivers): used to guess which free tile covers the most others.
-        val candSet = cands.toHashSet()
-        val partials = comps.filter { it !in candSet && it.maxX - it.minX >= 9 && it.maxY - it.minY >= 9 && it.area >= 25 }
-
         // Pieces of tiles that are partly hidden: tapping a free tile next to many of them uncovers more.
         val partials = comps.filter {
             it !in cands && it.area >= 25 && (it.maxX - it.minX + 1) >= 6 && (it.maxY - it.minY + 1) >= 6
         }
-        fun coversOf(c: Comp): Int = partials.count {
-            it.maxX >= c.minX - 5 && it.minX <= c.maxX + 5 && it.maxY >= c.minY - 5 && it.minY <= c.maxY + 5
-        }
-
         fun toTile(c: Comp): Tile {
             val bw = c.maxX - c.minX + 1
             val cx = (c.minX + c.maxX) / 2f
@@ -173,6 +164,7 @@ object TileDetector {
         if (depth == 0) return -trayN
         val key = tray.joinToString(",") + "|" + free.joinToString(",") + "#" + depth
         memo[key]?.let { return it }
+        if (memo.size > 30000) return -trayN
         var best = -trayN
         for (i in free.indices) {
             if (free[i] == 0) continue
@@ -194,8 +186,8 @@ object TileDetector {
     private const val DEPTH = 6
 
     /**
-     * Picks the next move while keeping the 7-slot tray from filling up.
-     * [attempt] > 0 means the previous taps changed nothing, so try the next-best plan.
+     * Picks the next move by looking a few taps ahead (only visible, free tiles are known).
+     * [attempt] > 0 means the previous taps changed nothing, so try the next-best move.
      */
     fun choose(scan: TileScan, attempt: Int = 0): Move {
         if (scan.board.isEmpty()) return Move(emptyList())
@@ -204,38 +196,51 @@ object TileDetector {
         val free = scan.board.filter { it.bright >= maxB - 18f }
 
         val clusters = ArrayList<Cluster>()
-        for (t in free.sortedBy { it.cy }) {   // upper tiles first
+        for (t in free.sortedBy { it.cy }) {
             val cl = clusters.firstOrNull { dist(it.rep, t.sig) < 14f } ?: Cluster(t.sig).also { clusters.add(it) }
             cl.free.add(t)
         }
         for (t in scan.tray) {
             clusters.minByOrNull { dist(it.rep, t.sig) }?.let { if (dist(it.rep, t.sig) < 20f) it.tray++ }
         }
+        if (clusters.isEmpty()) return Move(emptyList())
 
-        val occupied = scan.tray.size
-        val plans = ArrayList<Pair<Int, List<Tile>>>()   // score -> taps
-        for (cl in clusters) {
-            val k = cl.tray
-            val f = cl.free.size
-            if (f == 0) continue
-            // Finish a set that is already partly in the tray (always safe, frees slots).
-            if (k in 1..2 && f >= 3 - k) { plans.add(1000 + k * 10 to cl.free.take(3 - k)); continue }
-            // Three identical free tiles: needs two spare slots while the set is built.
-            if (k == 0 && f >= 3 && occupied <= 4) { plans.add(500 to cl.free.take(3)); continue }
-            // Single tap: never leave fewer than 2 free slots for a brand-new type,
-            // and never fill the last slot without completing a set.
-            val after = occupied + 1
-            if (after >= 7) continue
-            if (after >= 6 && k == 0) continue
-            val visible = k + f
-            plans.add(20 * k + 8 * f + (if (visible >= 3) 30 else 0) to cl.free.take(1))
+        // Tray tiles of types that are not on the free board still use up slots.
+        val n = clusters.size
+        val extra = (scan.tray.size - clusters.sumOf { it.tray }).coerceAtLeast(0)
+        val trayVec = IntArray(n + 1) { if (it < n) clusters[it].tray else extra }
+        val freeVec = IntArray(n + 1) { if (it < n) clusters[it].free.size else 0 }
+        val occupied = trayVec.sum()
+
+        val memo = HashMap<String, Int>()
+        val ranked = ArrayList<Triple<Int, Int, Int>>()   // value, tie-break, cluster index
+        for (i in 0 until n) {
+            if (freeVec[i] == 0) continue
+            val nt = trayVec.copyOf()
+            val nf = freeVec.copyOf()
+            nf[i]--
+            nt[i]++
+            var gain = 0
+            if (nt[i] == 3) { nt[i] = 0; gain = 10 }
+            if (nt.sum() >= TRAY_SIZE) continue          // would fill the tray without a match
+            val v = gain + search(nt, nf, DEPTH - 1, memo)
+            val tie = clusters[i].tray * 4 + (clusters[i].free.maxOfOrNull { it.covers } ?: 0)
+            ranked.add(Triple(v, tie, i))
         }
-        plans.sortByDescending { it.first }
-
-        if (plans.isEmpty()) {
+        if (ranked.isEmpty()) {
             // Nothing safe: ask for a power-up; the single tap is only a fallback.
             return Move(listOfNotNull(free.minByOrNull { it.cy }), needPowerUp = true)
         }
-        return Move(plans[attempt % plans.size].second)
+        ranked.sortWith(compareByDescending<Triple<Int, Int, Int>> { it.first }.thenByDescending { it.second })
+
+        val cl = clusters[ranked[attempt % ranked.size].third]
+        val k = cl.tray
+        val tiles = cl.free.sortedByDescending { it.covers }   // tiles that uncover the most first
+        val need = (3 - k).coerceAtLeast(1)
+        // Finish the whole set in one go when it is clearly possible and the tray has room.
+        if (tiles.size >= need && occupied + need - 1 <= TRAY_SIZE - 1) {
+            return Move(tiles.take(need))
+        }
+        return Move(tiles.take(1))
     }
 }
