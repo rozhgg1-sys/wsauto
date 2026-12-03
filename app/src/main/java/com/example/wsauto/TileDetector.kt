@@ -69,7 +69,6 @@ object TileDetector {
         }
         if (cands.isEmpty()) return TileScan(emptyList(), emptyList())
 
-        val wMax = cands.maxOf { it.maxX - it.minX + 1 }
         fun toTile(c: Comp): Tile {
             val bw = c.maxX - c.minX + 1
             val cx = (c.minX + c.maxX) / 2f
@@ -84,12 +83,16 @@ object TileDetector {
             }
             return Tile(cx * S, cy * S, bw * S.toFloat(), signature(px, w, h, cx, cy, bw), if (n > 0) sum / n else 0f)
         }
-        val board = cands.filter { (it.maxX - it.minX + 1) >= 0.85f * wMax }.map { toTile(it) }
-        val tray = cands.filter {
-            val bw = it.maxX - it.minX + 1
-            bw >= 0.35f * wMax && bw < 0.8f * wMax
-        }.map { toTile(it) }
-        return TileScan(board, tray)
+
+        // The tray is the row of slots at the top of the screen; everything below it is the board.
+        // (Tray tiles can be almost as big as board tiles, so size alone cannot tell them apart.)
+        val trayLimit = src.height * 0.28f
+        val trayC = cands.filter { (it.minY + it.maxY) / 2f * S < trayLimit }
+        val boardAll = cands.filter { (it.minY + it.maxY) / 2f * S >= trayLimit }
+        if (boardAll.isEmpty()) return TileScan(emptyList(), trayC.map { toTile(it) })
+        val wMax = boardAll.maxOf { it.maxX - it.minX + 1 }
+        val board = boardAll.filter { (it.maxX - it.minX + 1) >= 0.8f * wMax }.map { toTile(it) }
+        return TileScan(board, trayC.map { toTile(it) })
     }
 
     private fun hasRim(px: IntArray, w: Int, h: Int, c: Comp): Boolean {
@@ -142,8 +145,11 @@ object TileDetector {
         var tray = 0
     }
 
-    /** Which tiles to tap next (empty = nothing to do on this screen). */
-    fun choose(scan: TileScan): List<Tile> {
+    /**
+     * Which tiles to tap next (empty = nothing to do on this screen).
+     * [attempt] > 0 means the previous taps changed nothing, so try the next-best plan.
+     */
+    fun choose(scan: TileScan, attempt: Int = 0): List<Tile> {
         if (scan.board.isEmpty()) return emptyList()
         // Tiles noticeably darker than the brightest are covered by another tile: not tappable.
         val maxB = scan.board.maxOf { it.bright }
@@ -158,12 +164,16 @@ object TileDetector {
             clusters.minByOrNull { dist(it.rep, t.sig) }?.let { if (dist(it.rep, t.sig) < 20f) it.tray++ }
         }
 
+        val plans = ArrayList<List<Tile>>()
         // 1) finish a set that is already partly in the tray
         clusters.filter { it.tray in 1..2 && it.free.size >= 3 - it.tray }
-            .maxByOrNull { it.tray }?.let { return it.free.take(3 - it.tray) }
+            .sortedByDescending { it.tray }.forEach { plans.add(it.free.take(3 - it.tray)) }
         // 2) three identical free tiles
-        clusters.firstOrNull { it.free.size >= 3 }?.let { return it.free.take(3) }
-        // 3) otherwise take one tile of the most common type
-        return clusters.maxByOrNull { it.free.size + it.tray }?.free?.take(1) ?: emptyList()
+        clusters.filter { it.free.size >= 3 }.forEach { plans.add(it.free.take(3)) }
+        // 3) otherwise one tile of the type most likely to complete soon
+        clusters.filter { it.free.isNotEmpty() }
+            .sortedByDescending { it.tray * 2 + it.free.size }.forEach { plans.add(it.free.take(1)) }
+
+        return if (plans.isEmpty()) emptyList() else plans[attempt % plans.size]
     }
 }
