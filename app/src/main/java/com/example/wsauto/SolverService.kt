@@ -82,6 +82,8 @@ class SolverService : AccessibilityService() {
             val inGame = p.words.toSet()
             val sb = StringBuilder("${found.size} words in this ${p.grid.size}x${p.grid[0].size} grid")
             sb.append("\n(* = in the game's list, tap to close)\n")
+            sb.append("\nWord list read: ${p.words.joinToString(" ")}\n")
+            sb.append("Still to find: ${if (p.remaining.isEmpty()) "-" else p.remaining.joinToString(" ")}\n")
             found.groupBy { it.length }.toSortedMap(compareByDescending { it }).forEach { (len, ws) ->
                 sb.append("\n$len letters:\n")
                 sb.append(ws.joinToString("   ") { if (it in inGame) "$it*" else it })
@@ -236,7 +238,7 @@ class SolverService : AccessibilityService() {
     /** Swipes each still-unfound word; checks after every swipe whether it turned grey. */
     private suspend fun solveRemaining(p: Parsed, todo: List<String>, fuzz: Int) {
         for (w in todo) {
-            val candidates = Solver.findAll(p.grid, w, fuzz).take(4)
+            val candidates = candidatesFor(p.grid, w, fuzz)
             for (m in candidates) {
                 swipe(p.centers[m.start.r][m.start.c], p.centers[m.end.r][m.end.c], p.pitch)
                 delay(500)
@@ -245,6 +247,17 @@ class SolverService : AccessibilityService() {
                 if (now != null && w !in now.remaining) break   // word accepted
             }
         }
+    }
+
+    /** Exact placements first, also trying the word without 1-2 stray end letters (icon read as a letter). */
+    private fun candidatesFor(grid: List<CharArray>, w: String, fuzz: Int): List<Match> {
+        val variants = listOf(w, w.drop(1), w.dropLast(1), w.drop(2), w.drop(1).dropLast(1), w.dropLast(2))
+            .filter { it.length >= 3 }.distinct()
+        for (v in variants) {
+            val exact = Solver.findAll(grid, v, 0)
+            if (exact.isNotEmpty()) return exact.take(4)
+        }
+        return Solver.findAll(grid, w, fuzz).take(4)
     }
 
     /** True if every cell of the placement already has a coloured highlight behind it. */
