@@ -178,7 +178,7 @@ class SolverService : AccessibilityService() {
         var first = true
         var lastKey = ""
         var attempt = 0
-        var sinceRescue = 99
+        val powerUsed = IntArray(3)   // wand, shuffle, undo: at most 2 uses each per level
         try {
             while (true) {
                 try {
@@ -188,7 +188,6 @@ class SolverService : AccessibilityService() {
                     // move on to the next-best move instead of repeating the same one.
                     val key = "${scan.board.size}/${scan.tray.size}"
                     if (key == lastKey) attempt++ else { attempt = 0; lastKey = key }
-                    sinceRescue++
                     val mv = TileDetector.choose(scan, attempt)
                     if (mv.needPowerUp) {
                         // No safe tap left: use a power-up (bottom buttons) before the tray fills up.
@@ -203,18 +202,6 @@ class SolverService : AccessibilityService() {
                         }
                     }
                     val taps = mv.taps
-                    if (taps == null) {
-                        // Every move would overflow the tray: try the wand, then the shuffle button.
-                        val dm = resources.displayMetrics
-                        if (sinceRescue >= 3) {
-                            sinceRescue = 0
-                            tap(PointF(dm.widthPixels * 0.503f, dm.heightPixels * 0.910f)); delay(1800)
-                            tap(PointF(dm.widthPixels * 0.726f, dm.heightPixels * 0.910f)); delay(1800)
-                        } else {
-                            delay(1000)
-                        }
-                        continue
-                    }
                     if (taps.isNotEmpty()) {
                         idle = 0
                         for (t in taps) { tap(PointF(t.cx, t.cy)); delay(380) }
