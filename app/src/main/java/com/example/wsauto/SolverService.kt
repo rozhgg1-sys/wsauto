@@ -154,6 +154,8 @@ class SolverService : AccessibilityService() {
     private suspend fun tileLoop() {
         var idle = 0
         var first = true
+        var lastKey = ""
+        var attempt = 0
         try {
             while (true) {
                 try {
@@ -161,7 +163,11 @@ class SolverService : AccessibilityService() {
                     if (bmp == null) { delay(1200); continue }
                     val scan = withContext(Dispatchers.Default) { TileDetector.detect(bmp) }
                     if (first) { toast("Tiles: ${scan.board.size} on board, ${scan.tray.size} in tray"); first = false }
-                    val taps = TileDetector.choose(scan)
+                    // If the counts did not change since the last round, the last taps did nothing:
+                    // move on to the next-best plan instead of repeating the same one.
+                    val key = "${scan.board.size}/${scan.tray.size}"
+                    if (key == lastKey) attempt++ else { attempt = 0; lastKey = key }
+                    val taps = TileDetector.choose(scan, attempt)
                     if (taps.isNotEmpty()) {
                         idle = 0
                         for (t in taps) { tap(PointF(t.cx, t.cy)); delay(380) }
