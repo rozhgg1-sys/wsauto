@@ -113,12 +113,25 @@ object BlockSolver {
             var yb = -1
             for (y in 0 until h) for (x in xa..xb) if (mask[y * w + x]) { if (y < ya) ya = y; if (y > yb) yb = y }
             if (yb < 0) continue
-            val cols = Math.round((xb - xa + 1) / tcell)
-            val rows = Math.round((yb - ya + 1) / tcell)
-            if (cols < 1 || rows < 1 || cols > 5 || rows > 5) return null
-            val cw = (xb - xa + 1) / cols.toFloat()
-            val ch = (yb - ya + 1) / rows.toFloat()
-            if (cw < tcell * 0.65f || cw > tcell * 1.35f) return null
+            // Tray pieces are scaled to fit, so long pieces (4-5 cells) have smaller cells than short ones.
+            // Find the (cols, rows) whose cells come out square; prefer the largest plausible cell.
+            val bw = xb - xa + 1
+            val bh = yb - ya + 1
+            var cols = 0
+            var rows = 0
+            var bestSize = 0f
+            for (cc in 1..5) for (rr in 1..5) {
+                val cw0 = bw / cc.toFloat()
+                val ch0 = bh / rr.toFloat()
+                val err = Math.abs(cw0 - ch0) / maxOf(cw0, ch0)
+                val size = (cw0 + ch0) / 2f
+                if (err < 0.12f && size <= tcell * 1.12f && size >= tcell * 0.45f && size > bestSize) {
+                    bestSize = size; cols = cc; rows = rr
+                }
+            }
+            if (cols == 0) return null
+            val cw = bw / cols.toFloat()
+            val ch = bh / rows.toFloat()
             val cells = ArrayList<Int>()
             var grab: PointF? = null
             var bestD = Float.MAX_VALUE
