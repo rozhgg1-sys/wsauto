@@ -37,11 +37,12 @@ class SolverService : AccessibilityService() {
     private val nextButtons = setOf(
         "NEXT", "NEXT LEVEL", "CONTINUE", "PLAY", "CLAIM", "COLLECT",
         "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE",
-        "RETRY", "TRY AGAIN", "REPLAY", "RESTART", "NO THANKS", "NO, THANKS"
+        "RETRY", "TRY AGAIN", "REPLAY", "RESTART", "NO THANKS", "NO, THANKS", "SKIP"
     )
 
     private var panel: View? = null
     private var tilesButton: Button? = null
+    private var blocksButton: Button? = null
 
     override fun onServiceConnected() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -58,11 +59,17 @@ class SolverService : AccessibilityService() {
             setOnClickListener { toggleTiles() }
         }
         tilesButton = tiles
+        val blocks = Button(this).apply {
+            text = "BLOCKS"
+            setOnClickListener { toggleBlocks() }
+        }
+        blocksButton = blocks
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(start)
             addView(list)
             addView(tiles)
+            addView(blocks)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -122,8 +129,7 @@ class SolverService : AccessibilityService() {
     private fun toggle() {
         if (job?.isActive == true) {
             job?.cancel()
-            button?.text = "START"
-            tilesButton?.text = "TILES"
+            resetButtons()
             toast("Stopped")
         } else {
             hidePanel()
@@ -138,11 +144,98 @@ class SolverService : AccessibilityService() {
     private suspend fun ocr(bmp: Bitmap): Text =
         recognizer.process(InputImage.fromBitmap(bmp, 0)).await()
 
+    private fun resetButtons() {
+        button?.text = "START"
+        tilesButton?.text = "TILES"
+        blocksButton?.text = "BLOCKS"
+    }
+
+    private fun toggleBlocks() {
+        if (job?.isActive == true) {
+            job?.cancel()
+            resetButtons()
+            toast("Stopped")
+        } else {
+            hidePanel()
+            blocksButton?.text = "STOP"
+            job = scope.launch { blocksLoop() }
+        }
+    }
+
+    /** Two identical readings in a row, so animations (clears, new pieces sliding in) are ignored. */
+    private suspend fun stableBlocks(): Pair<Bitmap, BlockScan?>? {
+        var prevSig: String? = null
+        var lastBmp: Bitmap? = null
+        repeat(5) {
+            val bmp = screenshot()
+            if (bmp == null) { delay(500); return@repeat }
+            lastBmp = bmp
+            val s = withContext(Dispatchers.Default) { BlockSolver.scan(bmp) }
+            if (s == null) return bmp to null
+            if (s.sig == prevSig) return bmp to s
+            prevSig = s.sig
+            delay(450)
+        }
+        val b = lastBmp
+        return if (b != null) b to null else null
+    }
+
+    private suspend fun drag(a: PointF, b: PointF) =
+        gesture(Path().apply { moveTo(a.x, a.y); lineTo(b.x, b.y) }, 600)
+
+    /** 8x8 block puzzle: place the 3 pieces, repeat; on game over press Skip, then Play. */
+    private suspend fun blocksLoop() {
+        var idle = 0
+        var lastSig = ""
+        var attempt = 0
+        try {
+            while (true) {
+                try {
+                    val (bmp, scan) = stableBlocks() ?: run { delay(1000); null } ?: continue
+                    if (scan != null) {
+                        // If nothing changed since the last round, the drops missed: nudge the lift offset.
+                        if (scan.sig == lastSig) attempt++ else { attempt = 0; lastSig = scan.sig }
+                        val moves = BlockSolver.plan(scan)
+                        if (moves.isNotEmpty()) {
+                            idle = 0
+                            val g = scan.geo
+                            val lift = BlockSolver.LIFT + floatArrayOf(0f, -0.3f, 0.3f, -0.6f, 0.6f)[attempt % 5]
+                            for (m in moves) {
+                                val fx = g.x0 + (m.c0 + m.piece.cols / 2f) * g.cell
+                                val fy = g.y0 + (m.r0 + m.piece.rows) * g.cell + lift * g.cell
+                                drag(m.piece.grab, PointF(fx, fy))
+                                delay(900)
+                            }
+                            delay(600)
+                            continue
+                        }
+                    }
+                    // Not a playable board (game over / revive / results): press Skip, then Play.
+                    val text = ocr(bmp)
+                    if (tapButton(text)) { idle = 0; delay(1800); continue }
+                    idle++
+                    if (idle >= 3) {
+                        // Skip and Play sit at about the same height, below the middle of the screen.
+                        val dm = resources.displayMetrics
+                        tap(PointF(dm.widthPixels * 0.5f, dm.heightPixels * 0.835f))
+                        idle = 0
+                    }
+                    delay(1000)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    delay(1000)
+                }
+            }
+        } finally {
+            blocksButton?.text = "BLOCKS"
+        }
+    }
+
     private fun toggleTiles() {
         if (job?.isActive == true) {
             job?.cancel()
-            button?.text = "START"
-            tilesButton?.text = "TILES"
+            resetButtons()
             toast("Stopped")
         } else {
             hidePanel()
