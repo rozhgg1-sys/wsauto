@@ -34,7 +34,7 @@ object BlockSolver {
     private const val Y0 = 632f / 2576f
     private const val TRAY_SCALE = 0.491f
     const val LIFT = 1.75f
-    private const val BEAM = 12
+    private const val BEAM = 20
 
     fun geo(w: Int, h: Int) = BlockGeo(X0 * w, Y0 * h, CELL * w)
 
@@ -61,22 +61,19 @@ object BlockSolver {
         return BlockScan(board, pieces, g)
     }
 
+    /** Filled = most of 9 sample points inside the cell are coloured (ignores small particles/popups). */
     private fun cellFilled(bmp: Bitmap, cx: Float, cy: Float): Boolean {
-        var r = 0
-        var g = 0
-        var b = 0
-        var n = 0
-        for (d in intArrayOf(-8, 0, 8)) for (e in intArrayOf(-8, 0, 8)) {
+        var colored = 0
+        for (d in intArrayOf(-12, 0, 12)) for (e in intArrayOf(-12, 0, 12)) {
             val x = (cx + d).toInt().coerceIn(0, bmp.width - 1)
             val y = (cy + e).toInt().coerceIn(0, bmp.height - 1)
             val c = bmp.getPixel(x, y)
-            r += (c shr 16) and 255
-            g += (c shr 8) and 255
-            b += c and 255
-            n++
+            val r = (c shr 16) and 255
+            val g = (c shr 8) and 255
+            val bl = c and 255
+            if (maxOf(r, g, bl) - minOf(r, g, bl) > 40) colored++
         }
-        r /= n; g /= n; b /= n
-        return maxOf(r, g, b) - minOf(r, g, b) > 40
+        return colored >= 6
     }
 
     /** null = something in the tray area is not a piece (buttons, popups): not a board screen. */
@@ -163,7 +160,7 @@ object BlockSolver {
     }
 
     private class Placement(val r0: Int, val c0: Int, val mask: Long)
-    private class State(val board: Long, val moves: List<BlockMove>, val score: Float)
+    private class State(val board: Long, val moves: List<BlockMove>, val streak: Int, val acc: Float, val rank: Float)
 
     private fun placements(p: BlockPiece): List<Placement> {
         val out = ArrayList<Placement>()
@@ -181,7 +178,26 @@ object BlockSolver {
 
     private fun at(b: Long, r: Int, c: Int): Boolean = ((b ushr (r * N + c)) and 1L) == 1L
 
-    /** Higher is better: few filled cells, short filled/empty boundary, no sealed-off holes. */
+    /**
+     * Lines that are one to three cells from full (cells next to each other are easier to fill):
+     * these are the chances to clear a line with the next piece and so keep a combo going.
+     */
+    private fun readiness(b: Long): Float {
+        var total = 0f
+        for (i in 0 until N) for (o in 0..1) {
+            var first = -1
+            var last = -1
+            var count = 0
+            for (k in 0 until N) {
+                val filled = if (o == 0) at(b, i, k) else at(b, k, i)
+                if (!filled) { if (first < 0) first = k; last = k; count++ }
+            }
+            if (count in 1..3) total += (4 - count) * 4f * (if (last - first + 1 == count) 1f else 0.5f)
+        }
+        return total
+    }
+
+    /** Higher is better: few filled cells, short boundary, no sealed holes, lines close to full. */
     private fun eval(b: Long): Float {
         val filled = java.lang.Long.bitCount(b)
         var trans = 0
@@ -198,7 +214,7 @@ object BlockSolver {
                 if (up && down && left && right) isolated++
             }
         }
-        return -filled * 1.0f - trans * 1.5f - isolated * 12f
+        return -filled * 1.0f - trans * 1.5f - isolated * 12f + readiness(b)
     }
 
     /** Removes every full row and column; returns the new board and how many lines went. */
@@ -222,31 +238,42 @@ object BlockSolver {
         return out
     }
 
-    /** Best ordered list of drops for the visible pieces (as many as can be placed). */
-    fun plan(scan: BlockScan): List<BlockMove> {
+    class BlockPlan(val moves: List<BlockMove>, val endStreak: Int)
+
+    /**
+     * Best ordered list of drops for the visible pieces. Every placement that clears a line extends
+     * the combo streak (worth more the longer it gets); a placement that clears nothing breaks it.
+     * [startStreak] is the streak carried over from the previous set of pieces.
+     */
+    fun plan(scan: BlockScan, startStreak: Int = 0): BlockPlan {
         val pieces = scan.pieces
         val pl = pieces.map { placements(it) }
-        var best: List<BlockMove> = emptyList()
-        var bestScore = -1e9f
+        var best: State? = null
         for (order in permutations(pieces.indices.toList())) {
-            var states = listOf(State(scan.board, emptyList(), eval(scan.board)))
+            var states = listOf(State(scan.board, emptyList(), startStreak, 0f, 0f))
             for (idx in order) {
                 val next = ArrayList<State>()
                 for (st in states) for (p in pl[idx]) {
                     if ((st.board and p.mask) != 0L) continue
                     val (nb, lines) = clearLines(st.board or p.mask)
-                    val gain = lines * 40f
-                    next.add(State(nb, st.moves + BlockMove(pieces[idx], p.r0, p.c0), eval(nb) + gain))
+                    val streak = if (lines > 0) st.streak + 1 else 0
+                    var gain = 0f
+                    if (lines > 0) gain = lines * 40f + (lines - 1) * 20f + streak * 30f
+                    else if (st.streak > 0) gain = -20f * st.streak
+                    val acc = st.acc + gain
+                    val alive = if (streak > 0) 25f + 5f * streak else 0f
+                    next.add(State(nb, st.moves + BlockMove(pieces[idx], p.r0, p.c0), streak, acc, acc + eval(nb) + alive))
                 }
                 if (next.isEmpty()) continue            // this piece does not fit anywhere: skip it
-                next.sortByDescending { it.score }
+                next.sortByDescending { it.rank }
                 states = next.take(BEAM)
             }
             for (st in states) {
-                val better = st.moves.size > best.size || (st.moves.size == best.size && st.score > bestScore)
-                if (better) { best = st.moves; bestScore = st.score }
+                val b = best
+                if (b == null || st.moves.size > b.moves.size || (st.moves.size == b.moves.size && st.rank > b.rank)) best = st
             }
         }
-        return best
+        val b = best ?: return BlockPlan(emptyList(), startStreak)
+        return BlockPlan(b.moves, b.streak)
     }
 }
