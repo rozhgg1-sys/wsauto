@@ -162,68 +162,100 @@ class SolverService : AccessibilityService() {
         }
     }
 
-    /** Two identical readings in a row, so animations (clears, new pieces sliding in) are ignored. */
+    /** Same reading twice (so animations are ignored); if it never settles, use the latest one. */
     private suspend fun stableBlocks(): Pair<Bitmap, BlockScan?>? {
-        var prevSig: String? = null
+        val seen = HashSet<String>()
         var lastBmp: Bitmap? = null
-        repeat(5) {
+        var lastScan: BlockScan? = null
+        repeat(6) {
             val bmp = screenshot()
             if (bmp == null) { delay(500); return@repeat }
             lastBmp = bmp
             val s = withContext(Dispatchers.Default) { BlockSolver.scan(bmp) }
             if (s == null) return bmp to null
-            if (s.sig == prevSig) return bmp to s
-            prevSig = s.sig
+            lastScan = s
+            if (!seen.add(s.sig)) return bmp to s
             delay(450)
         }
         val b = lastBmp
-        return if (b != null) b to null else null
+        val s = lastScan
+        return if (b != null) (b to s) else null
     }
 
     private suspend fun drag(a: PointF, b: PointF) =
         gesture(Path().apply { moveTo(a.x, a.y); lineTo(b.x, b.y) }, 600)
 
-    /** 8x8 block puzzle: place the 3 pieces, repeat; on game over press Skip, then Play. */
+    private fun relaunchGame() {
+        val pkg = gamePackage ?: return
+        packageManager.getLaunchIntentForPackage(pkg)?.let {
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(it)
+        }
+    }
+
+    /**
+     * 8x8 block puzzle: place the 3 pieces (planning for combos), repeat.
+     * On game over press Skip, then Play. If it ever gets stuck it dismisses popups/ads and relaunches.
+     */
     private suspend fun blocksLoop() {
         var idle = 0
+        var quiet = 0          // rounds with nothing done
         var lastSig = ""
         var attempt = 0
+        var streak = 0         // combo streak carried between sets of pieces
         try {
             while (true) {
                 try {
-                    val (bmp, scan) = stableBlocks() ?: run { delay(1000); null } ?: continue
+                    val got = stableBlocks()
+                    if (got == null) {
+                        quiet++
+                        if (quiet >= 10) { performGlobalAction(GLOBAL_ACTION_BACK); quiet = 0; delay(1500) }
+                        delay(1000)
+                        continue
+                    }
+                    val (bmp, scan) = got
                     if (scan != null) {
+                        val pkg = rootInActiveWindow?.packageName?.toString()
+                        if (pkg != null && pkg != packageName && !pkg.contains("systemui")) gamePackage = pkg
                         // If nothing changed since the last round, the drops missed: nudge the lift offset.
                         if (scan.sig == lastSig) attempt++ else { attempt = 0; lastSig = scan.sig }
-                        val moves = BlockSolver.plan(scan)
-                        if (moves.isNotEmpty()) {
+                        val plan = BlockSolver.plan(scan, streak)
+                        if (plan.moves.isNotEmpty()) {
                             idle = 0
+                            quiet = 0
                             val g = scan.geo
                             val lift = BlockSolver.LIFT + floatArrayOf(0f, -0.3f, 0.3f, -0.6f, 0.6f)[attempt % 5]
-                            for (m in moves) {
+                            for (m in plan.moves) {
                                 val fx = g.x0 + (m.c0 + m.piece.cols / 2f) * g.cell
                                 val fy = g.y0 + (m.r0 + m.piece.rows) * g.cell + lift * g.cell
                                 drag(m.piece.grab, PointF(fx, fy))
                                 delay(900)
                             }
-                            delay(600)
+                            streak = plan.endStreak
+                            delay(700)
                             continue
                         }
                     }
-                    // Not a playable board (game over / revive / results): press Skip, then Play.
+                    // Not a playable board (game over / revive / results / popup): press Skip, then Play.
                     val text = ocr(bmp)
-                    if (tapButton(text)) { idle = 0; delay(1800); continue }
+                    if (tapButton(text)) { idle = 0; quiet = 0; streak = 0; delay(1800); continue }
                     idle++
+                    quiet++
                     if (idle >= 3) {
                         // Skip and Play sit at about the same height, below the middle of the screen.
                         val dm = resources.displayMetrics
                         tap(PointF(dm.widthPixels * 0.5f, dm.heightPixels * 0.835f))
                         idle = 0
                     }
+                    if (scan == null) {
+                        // Stuck on something that is not the game (an ad, a popup, another app).
+                        if (quiet == 6 || quiet == 12) { performGlobalAction(GLOBAL_ACTION_BACK); delay(1500) }
+                        if (quiet >= 18) { relaunchGame(); quiet = 0; delay(4000) }
+                    }
                     delay(1000)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     delay(1000)
                 }
             }
