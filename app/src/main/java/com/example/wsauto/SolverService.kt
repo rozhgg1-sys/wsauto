@@ -41,6 +41,30 @@ class SolverService : AccessibilityService() {
     )
 
     private var panel: View? = null
+    private var lastBeat = 0L
+
+    private fun beat() { lastBeat = android.os.SystemClock.elapsedRealtime() }
+
+    /**
+     * Runs [body] and restarts it if it makes no progress for 25 s (or ever ends by itself),
+     * so the loop cannot stop silently while the button still says STOP.
+     */
+    private fun supervised(body: suspend () -> Unit): Job = scope.launch {
+        while (isActive) {
+            beat()
+            val inner = launch { body() }
+            while (inner.isActive) {
+                delay(3000)
+                if (android.os.SystemClock.elapsedRealtime() - lastBeat > 25000) {
+                    inner.cancel()
+                    toast("Restarting...")
+                    break
+                }
+            }
+            withTimeoutOrNull(5000) { inner.join() }
+            delay(500)
+        }
+    }
     private var tilesButton: Button? = null
     private var blocksButton: Button? = null
 
@@ -134,7 +158,7 @@ class SolverService : AccessibilityService() {
         } else {
             hidePanel()
             button?.text = "STOP"
-            job = scope.launch { runLoop() }
+            job = supervised { runLoop() }
         }
     }
 
@@ -158,7 +182,7 @@ class SolverService : AccessibilityService() {
         } else {
             hidePanel()
             blocksButton?.text = "STOP"
-            job = scope.launch { blocksLoop() }
+            job = supervised { blocksLoop() }
         }
     }
 
@@ -205,6 +229,7 @@ class SolverService : AccessibilityService() {
         var streak = 0         // combo streak carried between sets of pieces
         try {
             while (true) {
+                beat()
                 try {
                     val got = stableBlocks()
                     if (got == null) {
@@ -260,7 +285,7 @@ class SolverService : AccessibilityService() {
                 }
             }
         } finally {
-            blocksButton?.text = "BLOCKS"
+            // buttons are reset by the stop handler
         }
     }
 
@@ -272,7 +297,7 @@ class SolverService : AccessibilityService() {
         } else {
             hidePanel()
             tilesButton?.text = "STOP"
-            job = scope.launch { tileLoop() }
+            job = supervised { tileLoop() }
         }
     }
 
@@ -306,6 +331,7 @@ class SolverService : AccessibilityService() {
         val powerUsed = IntArray(3)   // wand, shuffle, undo: at most 2 uses each per level
         try {
             while (true) {
+                beat()
                 try {
                     val (bmp, scan) = stableScan() ?: run { delay(1000); null } ?: continue
                     if (first) { toast("Tiles: ${scan.board.size} on board, ${scan.tray.size} in tray"); first = false }
@@ -351,7 +377,7 @@ class SolverService : AccessibilityService() {
                 }
             }
         } finally {
-            tilesButton?.text = "TILES"
+            // buttons are reset by the stop handler
         }
     }
 
@@ -366,6 +392,7 @@ class SolverService : AccessibilityService() {
         val picTried = mutableSetOf<String>()     // picture-mode swipes already done
         try {
             while (true) {
+                beat()
                 try {
                     // If the game was closed or we left it, bring it back.
                     val pkg = rootInActiveWindow?.packageName?.toString()
@@ -457,7 +484,7 @@ class SolverService : AccessibilityService() {
                 }
             }
         } finally {
-            button?.text = "START"
+            // buttons are reset by the stop handler
         }
     }
 
@@ -514,7 +541,13 @@ class SolverService : AccessibilityService() {
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
-    private suspend fun screenshot(): Bitmap? = suspendCancellableCoroutine { cont ->
+    /** Never waits more than 4 s: a lost callback must not freeze the whole loop. */
+    private suspend fun screenshot(): Bitmap? {
+        beat()
+        return withTimeoutOrNull(4000) { screenshotRaw() }
+    }
+
+    private suspend fun screenshotRaw(): Bitmap? = suspendCancellableCoroutine { cont ->
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(r: ScreenshotResult) {
                 val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
@@ -543,7 +576,13 @@ class SolverService : AccessibilityService() {
 
     private suspend fun tap(a: PointF) = gesture(Path().apply { moveTo(a.x, a.y) }, 60)
 
-    private suspend fun gesture(path: Path, duration: Long) = suspendCancellableCoroutine<Unit> { cont ->
+    /** Gestures also time out (duration + 2.5 s), so a swallowed gesture cannot hang the loop. */
+    private suspend fun gesture(path: Path, duration: Long) {
+        beat()
+        withTimeoutOrNull(duration + 2500) { gestureRaw(path, duration) }
+    }
+
+    private suspend fun gestureRaw(path: Path, duration: Long) = suspendCancellableCoroutine<Unit> { cont ->
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, duration)).build()
         val ok = dispatchGesture(g, object : GestureResultCallback() {
