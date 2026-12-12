@@ -37,7 +37,8 @@ class SolverService : AccessibilityService() {
     private val nextButtons = setOf(
         "NEXT", "NEXT LEVEL", "CONTINUE", "PLAY", "CLAIM", "COLLECT",
         "CLAIM REWARD", "COLLECT REWARD", "OK", "TAP TO CONTINUE",
-        "RETRY", "TRY AGAIN", "REPLAY", "RESTART", "NO THANKS", "NO, THANKS", "SKIP"
+        "RETRY", "TRY AGAIN", "REPLAY", "RESTART", "NO THANKS", "NO, THANKS", "SKIP",
+        "PLAY AGAIN", "NEW GAME", "TAP TO PLAY"
     )
 
     private var panel: View? = null
@@ -65,7 +66,7 @@ class SolverService : AccessibilityService() {
             delay(500)
         }
     }
-    private var tilesButton: Button? = null
+    private var thndrButton: Button? = null
     private var blocksButton: Button? = null
 
     override fun onServiceConnected() {
@@ -78,11 +79,11 @@ class SolverService : AccessibilityService() {
             text = "WORDS"
             setOnClickListener { showWords() }
         }
-        val tiles = Button(this).apply {
-            text = "TILES"
-            setOnClickListener { toggleTiles() }
+        val thndr = Button(this).apply {
+            text = "THNDR"
+            setOnClickListener { toggleThndr() }
         }
-        tilesButton = tiles
+        thndrButton = thndr
         val blocks = Button(this).apply {
             text = "BLOCKS"
             setOnClickListener { toggleBlocks() }
@@ -92,8 +93,8 @@ class SolverService : AccessibilityService() {
             orientation = LinearLayout.HORIZONTAL
             addView(start)
             addView(list)
-            addView(tiles)
             addView(blocks)
+            addView(thndr)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -170,8 +171,8 @@ class SolverService : AccessibilityService() {
 
     private fun resetButtons() {
         button?.text = "START"
-        tilesButton?.text = "TILES"
         blocksButton?.text = "BLOCKS"
+        thndrButton?.text = "THNDR"
     }
 
     private fun toggleBlocks() {
@@ -289,91 +290,108 @@ class SolverService : AccessibilityService() {
         }
     }
 
-    private fun toggleTiles() {
+    private fun toggleThndr() {
         if (job?.isActive == true) {
             job?.cancel()
             resetButtons()
             toast("Stopped")
         } else {
             hidePanel()
-            tilesButton?.text = "STOP"
-            job = supervised { tileLoop() }
+            thndrButton?.text = "STOP"
+            job = supervised { thndrLoop() }
         }
     }
 
-    /** Two screenshots in a row must agree, so animations ("Good!", ice, flying tiles) don't fool us. */
-    private suspend fun stableScan(): Pair<Bitmap, TileScan>? {
-        var prev: TileScan? = null
+    /** Same reading twice (so animations are ignored); if it never settles, use the latest one. */
+    private suspend fun stableThndr(): Pair<Bitmap, ThndrScan?>? {
+        val seen = HashSet<String>()
         var lastBmp: Bitmap? = null
-        var lastScan: TileScan? = null
+        var lastScan: ThndrScan? = null
         repeat(6) {
             val bmp = screenshot()
-            if (bmp == null) { delay(600); return@repeat }
-            val scan = withContext(Dispatchers.Default) { TileDetector.detect(bmp) }
+            if (bmp == null) { delay(500); return@repeat }
             lastBmp = bmp
-            lastScan = scan
-            val p = prev
-            if (p != null && p.board.size == scan.board.size && p.tray.size == scan.tray.size) return bmp to scan
-            prev = scan
+            val s = withContext(Dispatchers.Default) { ThndrSolver.scan(bmp) }
+            if (s == null) return bmp to null
+            lastScan = s
+            if (!seen.add(s.sig)) return bmp to s
             delay(450)
         }
         val b = lastBmp
         val s = lastScan
-        return if (b != null && s != null) b to s else null
+        return if (b != null) (b to s) else null
     }
 
-    /** "3 tile match" games: plan a few moves ahead, tap sets of identical tiles, use power-ups if stuck. */
-    private suspend fun tileLoop() {
+    /**
+     * THNDR 9x9 block puzzle: place the 3 pieces (rows, columns and 3x3 boxes clear), planning for combos
+     * and orange bonus blocks. Level-up / result / game-over screens are handled by pressing their buttons.
+     */
+    private suspend fun thndrLoop() {
         var idle = 0
-        var first = true
-        var lastKey = ""
+        var quiet = 0
+        var lastSig = ""
         var attempt = 0
-        val powerUsed = IntArray(3)   // wand, shuffle, undo: at most 2 uses each per level
+        var streak = 0
+        // (finger below last row, finger left of piece centre) in cells: first the measured value, then nudges.
+        val nudges = arrayOf(
+            floatArrayOf(0f, 0f), floatArrayOf(-0.25f, 0f), floatArrayOf(0.25f, 0f),
+            floatArrayOf(0f, 0.25f), floatArrayOf(0f, -0.25f), floatArrayOf(-0.25f, 0.25f), floatArrayOf(0.25f, -0.25f)
+        )
         try {
             while (true) {
                 beat()
                 try {
-                    val (bmp, scan) = stableScan() ?: run { delay(1000); null } ?: continue
-                    if (first) { toast("Tiles: ${scan.board.size} on board, ${scan.tray.size} in tray"); first = false }
-                    // If the counts did not change since the last round, the last taps did nothing:
-                    // move on to the next-best move instead of repeating the same one.
-                    val key = "${scan.board.size}/${scan.tray.size}"
-                    if (key == lastKey) attempt++ else { attempt = 0; lastKey = key }
-                    val mv = TileDetector.choose(scan, attempt)
-                    if (mv.needPowerUp) {
-                        // No safe tap left: use a power-up (bottom buttons) before the tray fills up.
-                        val i = powerUsed.indexOfFirst { it < 2 }
-                        if (i >= 0) {
-                            powerUsed[i]++
-                            val dm = resources.displayMetrics
-                            val fx = floatArrayOf(0.503f, 0.723f, 0.283f)[i]
-                            tap(PointF(dm.widthPixels * fx, dm.heightPixels * 0.912f))
-                            delay(1800)
+                    val got = stableThndr()
+                    if (got == null) {
+                        quiet++
+                        if (quiet >= 10) { performGlobalAction(GLOBAL_ACTION_BACK); quiet = 0; delay(1500) }
+                        delay(1000)
+                        continue
+                    }
+                    val (bmp, scan) = got
+                    if (scan != null) {
+                        val pkg = rootInActiveWindow?.packageName?.toString()
+                        if (pkg != null && pkg != packageName && !pkg.contains("systemui")) gamePackage = pkg
+                        // If nothing changed since the last round, the drops missed: nudge the finger offsets.
+                        if (scan.sig == lastSig) attempt++ else { attempt = 0; lastSig = scan.sig }
+                        val plan = ThndrSolver.plan(scan, streak)
+                        if (plan.moves.isNotEmpty()) {
+                            idle = 0
+                            quiet = 0
+                            val g = scan.geo
+                            val nd = nudges[attempt % nudges.size]
+                            for (m in plan.moves) {
+                                val centerX = g.cx0 + (m.c0 + (m.piece.cols - 1) / 2f) * g.pitch
+                                val lastRowY = g.cy0 + (m.r0 + m.piece.rows - 1) * g.pitch
+                                val fx = centerX - (ThndrSolver.FINGER_LEFT + nd[1]) * g.pitch
+                                val fy = lastRowY + (ThndrSolver.FINGER_BELOW + nd[0]) * g.pitch
+                                drag(m.piece.grab, PointF(fx, fy))
+                                delay(900)
+                            }
+                            streak = plan.endStreak
+                            delay(700)
                             continue
                         }
                     }
-                    val taps = mv.taps
-                    if (taps.isNotEmpty()) {
-                        idle = 0
-                        for (t in taps) { tap(PointF(t.cx, t.cy)); delay(380) }
-                        delay(700)
-                        continue
-                    }
-                    // No tiles: level finished/failed or a popup. Press Next / Continue / Retry ...
-                    powerUsed.fill(0)
+                    // Not a playable board (level up / results / game over / popup): press its button.
                     val text = ocr(bmp)
-                    if (tapButton(text)) { idle = 0; delay(2000); continue }
+                    if (tapButton(text)) { idle = 0; quiet = 0; streak = 0; delay(1800); continue }
                     idle++
-                    if (idle >= 4) {
+                    quiet++
+                    if (idle >= 3) {
                         val dm = resources.displayMetrics
-                        tap(PointF(dm.widthPixels / 2f, dm.heightPixels * 0.6f))
+                        tap(PointF(dm.widthPixels * 0.5f, dm.heightPixels * 0.835f))
                         idle = 0
                     }
-                    delay(1200)
+                    if (scan == null) {
+                        if (quiet == 6 || quiet == 12) { performGlobalAction(GLOBAL_ACTION_BACK); delay(1500) }
+                        if (quiet >= 18) { relaunchGame(); quiet = 0; delay(4000) }
+                    }
+                    delay(1000)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
-                    delay(1200)
+                } catch (e: Throwable) {
+                    delay(1000)
                 }
             }
         } finally {
