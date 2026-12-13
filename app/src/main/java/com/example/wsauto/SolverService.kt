@@ -210,6 +210,30 @@ class SolverService : AccessibilityService() {
     private suspend fun drag(a: PointF, b: PointF) =
         gesture(Path().apply { moveTo(a.x, a.y); lineTo(b.x, b.y) }, 600)
 
+    private suspend fun dispatchStroke(g: GestureDescription): Boolean = suspendCancellableCoroutine { cont ->
+        val ok = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(d: GestureDescription?) { if (cont.isActive) cont.resume(true) }
+            override fun onCancelled(d: GestureDescription?) { if (cont.isActive) cont.resume(false) }
+        }, null)
+        if (!ok && cont.isActive) cont.resume(false)
+    }
+
+    /**
+     * Drags a -> b, then keeps the finger down at b for a moment. The dragged piece follows the finger
+     * with a delay; releasing the instant the finger arrives drops it where it still is (short of the
+     * target), which the game rejects. Holding lets it catch up first.
+     */
+    private suspend fun dragHold(a: PointF, b: PointF) {
+        beat()
+        val p1 = Path().apply { moveTo(a.x, a.y); lineTo(b.x, b.y) }
+        val s1 = GestureDescription.StrokeDescription(p1, 0, 700, true)
+        val done = withTimeoutOrNull(4000) { dispatchStroke(GestureDescription.Builder().addStroke(s1).build()) }
+        if (done != true) return
+        val p2 = Path().apply { moveTo(b.x, b.y); lineTo(b.x + 1f, b.y) }
+        val s2 = s1.continueStroke(p2, 0, 700, false)
+        withTimeoutOrNull(4000) { dispatchStroke(GestureDescription.Builder().addStroke(s2).build()) }
+    }
+
     private fun relaunchGame() {
         val pkg = gamePackage ?: return
         packageManager.getLaunchIntentForPackage(pkg)?.let {
@@ -365,8 +389,8 @@ class SolverService : AccessibilityService() {
                                 val lastRowY = g.cy0 + (m.r0 + m.piece.rows - 1) * g.pitch
                                 val fx = centerX - (ThndrSolver.FINGER_LEFT + nd[1]) * g.pitch
                                 val fy = lastRowY + (ThndrSolver.FINGER_BELOW + nd[0]) * g.pitch
-                                drag(m.piece.grab, PointF(fx, fy))
-                                delay(900)
+                                dragHold(m.piece.grab, PointF(fx, fy))
+                                delay(700)
                             }
                             streak = plan.endStreak
                             delay(700)
